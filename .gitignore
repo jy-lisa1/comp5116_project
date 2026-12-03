@@ -1,5 +1,5 @@
 # raw data
-data/raw/*
+data/raw/globi-bees-filtered_file.tsv.gz
 !data/raw/.gitkeep
 
 # ==============================
@@ -32,6 +32,8 @@ dist/
 # Machine Learning
 # ==============================
 models/
+!src/models/
+!src/models/ewc.py
 checkpoints/
 *.pth
 *.pt
