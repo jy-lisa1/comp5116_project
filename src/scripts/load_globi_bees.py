@@ -35,7 +35,6 @@ KEEP_COLUMNS = [
 # columns whose values must be present in the df, otherwise drop the row
 REQUIRED_COLUMNS = ["eventDate", "sourceTaxonName", "targetTaxonName"]
 
-BEE_ORDER = "Hymenoptera"
 PLANT_ORDERS = [
     "Rosales",
     "Asterales",
@@ -91,7 +90,38 @@ BEE_FAMILIES = [
     "Halictidae",
     "Megachilidae",
     "Melittidae",
+    "Stenotritidae",
 ]
+
+def orient_bee_plant_interactions(df):
+    """Require a recognized bee family and plant order on opposite sides."""
+    source_order = df["sourceTaxonOrderName"]
+    target_order = df["targetTaxonOrderName"]
+    source_family = df["sourceTaxonFamilyName"].isin(BEE_FAMILIES)
+    target_family = df["targetTaxonFamilyName"].isin(BEE_FAMILIES)
+    source_bee = source_family & (source_order.isna() | source_order.eq("Hymenoptera"))
+    target_bee = target_family & (target_order.isna() | target_order.eq("Hymenoptera"))
+    source_plant = df["sourceTaxonOrderName"].isin(PLANT_ORDERS)
+    target_plant = df["targetTaxonOrderName"].isin(PLANT_ORDERS)
+    forward = source_bee & target_plant & ~target_family & ~source_plant
+    reverse = target_bee & source_plant & ~source_family & ~target_plant
+    corrected = df.loc[forward | reverse].copy()
+    reversed_rows = reverse.loc[corrected.index]
+    for source in df.columns:
+        target = "target" + source[len("source"):]
+        if source.startswith("sourceTaxon") and target in df:
+            corrected.loc[reversed_rows, [source, target]] = (
+                corrected.loc[reversed_rows, [target, source]].to_numpy()
+            )
+    print(f"Taxonomy audit: {len(df):,} input, {forward.sum():,} forward, "
+          f"{reverse.sum():,} reversed, {len(df) - len(corrected):,} excluded")
+    print(f"Conflicting bee family and order: "
+          f"{(source_family & ~source_bee).sum():,} source, "
+          f"{(target_family & ~target_bee).sum():,} target")
+    for side in ("source", "target"):
+        ranks = [f"{side}Taxon{rank}Name" for rank in ("Genus", "Family", "Order")]
+        print(f"{side} missing ranks before filtering: {df[ranks].isna().sum().to_dict()}")
+    return corrected
 
 def load_data():
     """Load the compressed GloBI TSV into a pandas DataFrame."""
