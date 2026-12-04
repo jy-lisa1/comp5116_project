@@ -1,4 +1,5 @@
 
+import argparse
 import json
 from pathlib import Path
 
@@ -7,7 +8,10 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from sklearn.preprocessing import StandardScaler
+if __package__:
+    from .load_globi_bees import orient_bee_plant_interactions
+else:
+    from load_globi_bees import orient_bee_plant_interactions
 
 METADATA_KEY = b"multilabel_genus_cols"
 
@@ -19,25 +23,11 @@ BATCH_RANGES = {
     5: (2025, 2025),
 }
 
-previous_interactions = set()
-
-
-def build_multi_label_genus_dataset(
-    parquet_path: Path | str = Path("data") / "processed" / "bees.parquet",
-    grid_degrees: float = 0.5,
-    min_genus_count: int = 20,
-) -> tuple[dict, list[str]]:
-
-    """
-    Build multi-label plant genus targets assuming:
-      - source* columns = bee
-      - target* columns = plant
-    """
-
-    global previous_interactions
-    previous_interactions.clear()
-
-    df = pd.read_parquet(Path(parquet_path)).copy()
+def prepare_interaction_rows(df: pd.DataFrame, grid_degrees: float = 0.5) -> pd.DataFrame:
+    """Orient and bin source observations before applying a label vocabulary."""
+    if not np.isfinite(grid_degrees) or grid_degrees <= 0:
+        raise ValueError("Grid size must be finite and positive")
+    df = orient_bee_plant_interactions(df)
 
     df["bee_species"] = df["sourceTaxonName"]
     df["bee_genus"] = df["sourceTaxonGenusName"]
@@ -54,11 +44,21 @@ def build_multi_label_genus_dataset(
         ]
     )
 
-    event_dt = pd.to_datetime(df["eventDate"], utc=True, errors="coerce")
+    event_dt = pd.to_datetime(df["eventDate"], format="mixed", utc=True, errors="coerce")
     df = df.loc[event_dt.notna()].copy()
     df["eventDate"] = event_dt.loc[df.index]
     df["year"] = df["eventDate"].dt.year.astype(int)
     df["month"] = df["eventDate"].dt.month.astype(int)
+    latitude = pd.to_numeric(df["decimalLatitude"], errors="coerce")
+    longitude = pd.to_numeric(df["decimalLongitude"], errors="coerce")
+    valid_coords = latitude.between(-90, 90) & longitude.between(-180, 180)
+    print(f"Excluded {(~valid_coords).sum():,} out-of-range or nonnumeric coordinate pairs")
+    df = df.loc[valid_coords].copy()
+    df["decimalLatitude"] = latitude.loc[df.index]
+    df["decimalLongitude"] = longitude.loc[df.index]
+    first_year = min(start for start, _ in BATCH_RANGES.values())
+    last_year = max(end for _, end in BATCH_RANGES.values())
+    df = df.loc[df["year"].between(first_year, last_year)].copy()
 
     # Format latitude and longitude into grid bins.
     df["lat_bin"] = (
@@ -68,12 +68,28 @@ def build_multi_label_genus_dataset(
     df["lon_bin"] = (
         np.floor(df["decimalLongitude"] / grid_degrees) * grid_degrees
     ).round(4)
+    return df
+
+
+def build_multi_label_genus_dataset(
+    parquet_path: Path | str = Path("data") / "processed" / "bees.parquet",
+    grid_degrees: float = 0.5,
+    min_genus_count: int = 20,
+    output_dir: Path | str = Path("data/processed/audited"),
+) -> tuple[dict, list[str]]:
+    """Build batches with a vocabulary fitted to all chronological observations."""
+    if min_genus_count < 1:
+        raise ValueError("Minimum genus count must be positive")
+    previous_interactions = set()
+    df = prepare_interaction_rows(pd.read_parquet(Path(parquet_path)), grid_degrees)
 
     # Filter rare plant genera using the entire dataset.
     genus_counts = df["plant_genus"].value_counts()
     allowed_genera = sorted(
         genus_counts[genus_counts >= min_genus_count].index.tolist()
     )
+    if not allowed_genera:
+        raise ValueError("No plant genera meet the minimum frequency")
 
     df = df[df["plant_genus"].isin(allowed_genera)].copy()
 
@@ -95,9 +111,8 @@ def build_multi_label_genus_dataset(
 
     for col in categorical_columns:
 
-        values = df[col].astype("string").fillna("UNKNOWN")
-
-        categories = sorted(values.unique().tolist())
+        values = df[col].astype("string")
+        categories = sorted(values.dropna().unique().tolist())
 
         mapping = {
             category: index + 1
@@ -124,7 +139,7 @@ def build_multi_label_genus_dataset(
     }
 
     # Save categorical encoding mappings.
-    processed_dir = Path("data") / "processed"
+    processed_dir = Path(output_dir)
     processed_dir.mkdir(parents=True, exist_ok=True)
 
     with open(
@@ -139,11 +154,6 @@ def build_multi_label_genus_dataset(
 
     group_cols = ["bee_species", "month", "lat_bin", "lon_bin"]
 
-    # Initialize geographic standardization.
-    # Fit on Batch 1 and reuse the same scaler for subsequent batches.
-    geo_scaler = StandardScaler()
-    scaler_fitted = False
-
     for batch, (start_year, end_year) in BATCH_RANGES.items():
 
         batch_df = df[df["year"].between(start_year, end_year)].copy()
@@ -156,15 +166,11 @@ def build_multi_label_genus_dataset(
         )
 
         # Create multi-label target matrix using the global label vocabulary.
-        Y = pd.DataFrame(
-            0,
-            index=grouped_lists.index,
-            columns=allowed_genera,
-            dtype=np.uint8,
-        )
-
-        for idx, genera in enumerate(grouped_lists["plant_genus"]):
-            Y.loc[idx, list(genera)] = 1
+        observations = grouped_lists["plant_genus"].explode()
+        label_indices = observations.map(encoding_maps["plant_genus"]).to_numpy(dtype=int)
+        targets = np.zeros((len(grouped_lists), len(allowed_genera)), dtype=np.uint8)
+        targets[observations.index.to_numpy(), label_indices] = 1
+        Y = pd.DataFrame(targets, index=grouped_lists.index, columns=allowed_genera)
 
         # Attach bee taxonomy metadata.
         bee_meta = (
@@ -198,7 +204,7 @@ def build_multi_label_genus_dataset(
             2 * np.pi * (X["month"] - 1) / 12
         )
 
-        # Cyclical geographic encoding
+        # Normalize latitude and wrap longitude.
         X["latitude"] = X["lat_bin"] / 90.0
 
         X["longitude_sin"] = np.sin(np.radians(X["lon_bin"]))
@@ -275,17 +281,21 @@ def save_multi_label_parquet(
 
 
 if __name__ == "__main__":
-
-    batch_datasets, label_cols = build_multi_label_genus_dataset()
-
-    processed_dir = Path("data") / "processed"
+    parser = argparse.ArgumentParser(description="Build direction-audited chronological batches.")
+    parser.add_argument("--input", type=Path, default=Path("data/processed/bees.parquet"))
+    parser.add_argument("--output-dir", type=Path, default=Path("data/processed"))
+    parser.add_argument("--min-genus-count", type=int, default=20)
+    args = parser.parse_args()
+    batch_datasets, label_cols = build_multi_label_genus_dataset(
+        args.input, min_genus_count=args.min_genus_count, output_dir=args.output_dir
+    )
 
     for batch, (X, Y) in batch_datasets.items():
 
         start_year, end_year = BATCH_RANGES[batch]
 
         output_path = (
-            processed_dir / f"globi_multilabel_batch_{batch}.parquet"
+            args.output_dir / f"globi_multilabel_batch_{batch}.parquet"
         )
 
         save_multi_label_parquet(
