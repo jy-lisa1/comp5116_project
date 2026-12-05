@@ -1,6 +1,7 @@
 
 import argparse
 import json
+import re
 from pathlib import Path
 
 import numpy as np
@@ -22,6 +23,56 @@ BATCH_RANGES = {
     4: (2024, 2024),
     5: (2025, 2025),
 }
+
+
+def species_key(name):
+    """Reduce a name to 'Genus species'.
+    Drops subgenus in brackets, author/year and subspecies; returns None if there is no clean binomial."""
+    if not isinstance(name, str):
+        return None
+    name = re.sub(r"\([^)]*\)", " ", name)   # remove subgenus, e.g. "Andrena (Plastandrena) x" -> "Andrena x"
+    m = re.match(r"^\s*([A-Za-z]{3,})\s+([A-Za-z\-]{3,})\b", name)
+    if not m or m.group(2).lower() in ("sp", "spp", "cf", "aff"):
+        return None
+    return f"{m.group(1).capitalize()} {m.group(2).lower()}"
+
+
+def load_body_size(trait_dir: Path | str) -> pd.Series:
+    """Body size (ITD, mm) per 'Genus species', averaged over the European and Ostwald tables."""
+    trait_dir = Path(trait_dir)
+
+    eu = pd.read_csv(
+        trait_dir / "bee_trait_20240922.csv",
+        sep=";",
+        decimal=",",
+        encoding="latin-1",
+        low_memory=False,
+    )
+    eu = eu[["Species", "ITD_F_mm"]].rename(columns={"Species": "name", "ITD_F_mm": "itd"})
+    eu["itd"] = pd.to_numeric(eu["itd"], errors="coerce")
+
+    parts = []
+    for fname, name_col in (
+        ("Sup Table 4 Morphological Dataset Revised.csv", "verbatimAcceptedNameUsage"),
+        ("Sup Table 5 Trait Data Template.csv", "acceptedNameUsage"),
+    ):
+        t = pd.read_csv(trait_dir / fname, encoding="latin-1", low_memory=False)
+        # keep only intertegular distance; "body size" also holds wing/body/thorax lengths
+        t = t[(t["traitName"] == "body size") & (t["measurementType"] == "ITD")]
+        parts.append(
+            pd.DataFrame(
+                {
+                    "name": t[name_col],
+                    "itd": pd.to_numeric(t["measurementValue"], errors="coerce"),
+                }
+            )
+        )
+
+    both = pd.concat([eu] + parts)
+    both["species_key"] = both["name"].map(species_key)
+    both = both.dropna(subset=["species_key", "itd"])
+    return both.groupby("species_key")["itd"].mean()
+
 
 def prepare_interaction_rows(df: pd.DataFrame, grid_degrees: float = 0.5) -> pd.DataFrame:
     """Orient and bin source observations before applying a label vocabulary."""
@@ -76,6 +127,7 @@ def build_multi_label_genus_dataset(
     grid_degrees: float = 0.5,
     min_genus_count: int = 20,
     output_dir: Path | str = Path("data/processed/audited"),
+    trait_dir: Path | str = Path("data/raw"),
 ) -> tuple[dict, list[str]]:
     """Build batches with a vocabulary fitted to all chronological observations."""
     if min_genus_count < 1:
@@ -149,6 +201,9 @@ def build_multi_label_genus_dataset(
     ) as f:
         json.dump(encoding_maps, f, indent=4)
 
+    # Load bee body size (ITD in mm) from the trait tables once.
+    body_sizes = load_body_size(trait_dir)
+
     # Create one multi-label dataset per temporal batch.
     batch_datasets = {}
 
@@ -185,6 +240,12 @@ def build_multi_label_genus_dataset(
                 ]
             ]
             .drop_duplicates(subset=["bee_species"])
+            .copy()
+        )
+
+        # Body size in mm; 0 where the species has no measurement.
+        bee_meta["body_size_mm"] = (
+            bee_meta["bee_species"].map(species_key).map(body_sizes).fillna(0.0)
         )
 
         X = grouped_lists[group_cols].merge(
@@ -225,6 +286,8 @@ def build_multi_label_genus_dataset(
             f"{len(interactions):,} unique interactions, "
             f"{interactions['plant_genus'].nunique():,} plant genera"
         )
+
+        print(f"  body size known for {(X['body_size_mm'] > 0).mean():.1%} of rows")
 
         current_interactions = set(
             zip(
@@ -284,10 +347,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Build direction-audited chronological batches.")
     parser.add_argument("--input", type=Path, default=Path("data/processed/bees.parquet"))
     parser.add_argument("--output-dir", type=Path, default=Path("data/processed"))
+    parser.add_argument("--trait-dir", type=Path, default=Path("data/raw"))
     parser.add_argument("--min-genus-count", type=int, default=20)
     args = parser.parse_args()
     batch_datasets, label_cols = build_multi_label_genus_dataset(
-        args.input, min_genus_count=args.min_genus_count, output_dir=args.output_dir
+        args.input,
+        min_genus_count=args.min_genus_count,
+        output_dir=args.output_dir,
+        trait_dir=args.trait_dir,
     )
 
     for batch, (X, Y) in batch_datasets.items():
@@ -306,3 +373,5 @@ if __name__ == "__main__":
         )
 
         print(f"Batch {batch}: {start_year}-{end_year}")
+
+    
