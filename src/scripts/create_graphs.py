@@ -19,13 +19,56 @@ def find_project_root() -> Path:
     return project_root
 
 
+JUDGE_DIR = "judge_ablations"
+
+
+def load_judge_results(path: Path) -> dict[str, pd.DataFrame]:
+    """Reads a judge ablation file (long format: table, metric, after_batch, eval_batch, value)."""
+    df = pd.read_csv(path)
+    data = {
+        "summary": (
+            df[df["table"] == "summary"]
+            .pivot(index="after_batch", columns="metric", values="value")
+            .reset_index()
+        ),
+        "per_batch_forgetting": (
+            df[df["table"] == "per_batch_forgetting"]
+            .pivot(index="eval_batch", columns="metric", values="value")
+            .rename_axis(index="batch", columns=None)
+            .reset_index()
+        ),
+    }
+    for metric in ["macro_f1", "acc", "macro_prec", "micro_prec"]:
+        data[f"{metric}_matrix"] = (
+            df[(df["table"] == "matrix") & (df["metric"] == metric)]
+            .pivot(index="after_batch", columns="eval_batch", values="value")
+        )
+    return data
+
+
+def best_judge_run(results_dir: Path) -> set[str]:
+    """Name of the judge ablation with the highest final avg_seen_f1 (empty set if none)."""
+    scores = {}
+    for path in (results_dir / JUDGE_DIR).glob("*.csv"):
+        summary = load_judge_results(path)["summary"]
+        scores[path.stem] = summary.loc[summary["after_batch"].idxmax(), "avg_seen_f1"]
+    if not scores:
+        return set()
+    best = max(scores, key=scores.get)
+    print(f"Best judge run (final avg_seen_f1): {best}")
+    return {best}
+
+
 def load_model_results(results_dir: Path, model_name: str) -> dict[str, pd.DataFrame]:
     """Loads summary, matrices, and per-batch forgetting for a model."""
     model_dir = results_dir / model_name
     combined_file = results_dir / f"{model_name}.csv"
+    judge_file = results_dir / JUDGE_DIR / f"{model_name}.csv"
 
     data = {}
-    if model_dir.is_dir():
+    if judge_file.is_file():
+        data = load_judge_results(judge_file)
+    elif model_dir.is_dir():
         data["summary"] = pd.read_csv(model_dir / "summary.csv")
         data["macro_f1_matrix"] = pd.read_csv(model_dir / "macro_f1_matrix.csv", index_col=0)
         data["acc_matrix"] = pd.read_csv(model_dir / "acc_matrix.csv", index_col=0)
@@ -192,6 +235,7 @@ if __name__ == "__main__":
             for p in results_dir.glob("*.csv")
             if p.stem != "model_leaderboard"
         }
+        | best_judge_run(results_dir)
     )
 
     if not discovered_models:
