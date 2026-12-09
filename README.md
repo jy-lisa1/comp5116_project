@@ -48,19 +48,22 @@ src/
     ewc.py            # EWC (online, Fisher-weighted penalty)
     lwf.py            # LwF: make_teacher, distillation_loss
     replay.py         # ReplayMemory (uniform or rarity-aware)
-    judge.py          # evidence-gated judge (proposed method)
+    judge_merge.py    # evidence-gated weight merging (proposed method)
   noteboooks/         # note: folder name has three o's
     baseline_model.ipynb      # naive fine-tuning
     ewc_model.ipynb
     lwf_model.ipynb
     replay_model.ipynb
     ablation_studies.ipynb    # EWC / LwF / replay and their combinations
-    judge_model.ipynb         # the proposed method and its ablations
+    judge_merge_model.ipynb   # the proposed method and its baseline
     exploration*.ipynb, add features.ipynb   # data exploration only
 results/
-  naive_baseline/, ewc_model/, lwf_model/, replay_model/   # per-method CSVs
+  naive_baseline/, ewc_model/, lwf_model/, replay_model/   # per-method CSVs, incl. f1@5_matrix.csv
   judge_ablations/            # one CSV per judge ablation run
-  comparison/                 # comparison plots
+    f1@5_matrices/            # the F1@5 matrix of each judge run (same file name)
+  comparison/                 # comparison graphs (F1@5), made by src/scripts/create_graphs.py
+    judge_ablations/          # graphs comparing the judge ablations only
+runs/ablation/                # ablation_studies.ipynb output (summary.csv, per_batch_metrics.csv)
 ```
 
 Notebooks find the project root by searching upward for `data/processed/`. They import model code
@@ -174,10 +177,13 @@ python src/scripts/multi_label_batch_transformation.py # -> data/processed/globi
 | `month_sin`, `month_cos`, `latitude`, `longitude_sin`, `longitude_cos` | continuous |
 | `body_size_mm` | **dropped**, see below |
 
-Body size was tested and gave no gain. Also, a value of 0 means "missing", but the model reads it as
-"smallest bee". It is therefore off in `judge_model.ipynb`. It is **still on**
-(`USE_BODY_SIZE = True`) in `ewc_model.ipynb`, `lwf_model.ipynb`, `replay_model.ipynb` and
-`ablation_studies.ipynb`. Keep this in mind when comparing results.
+Body size worsened the main results. A value of 0 means "missing", but the model reads it as
+"smallest bee". It is therefore **not used by any model**: it was removed from the EWC, LwF, replay
+and ablation notebooks on 2026-12-08 (EWC, LwF and replay were rerun), and the baseline and merged
+notebooks never used it. The column is still written to the batch parquets.
+
+Removing it raised Hit@5 by 0.001–0.005 for EWC, LwF and replay (seed 42), but lowered rare-genus
+Recall@5 for replay (0.095 → 0.082) and LwF (0.047 → 0.041); EWC's was unchanged (0.057).
 
 ---
 
@@ -236,6 +242,30 @@ is 0, so accuracy is about 0.99 for any model.
 `baseline_model.ipynb` still uses an older evaluation function that reports only the threshold
 metrics. The other method notebooks share one `evaluate_on_batch`, which includes the ranking
 metrics; it should be copied unchanged into any new notebook.
+
+### Graphs (`src/scripts/create_graphs.py`)
+
+Run `python src/scripts/create_graphs.py` after the method notebooks. It overwrites the PNGs in
+`results/comparison/`. All graphs use **F1@5**, except the sequential graph, which still uses
+macro-F1 and micro-precision.
+
+| File | Content |
+|---|---|
+| `comparison/f1_matrices.png` | F1@5 matrix heatmap per method |
+| `comparison/performance_after_final_batch_comparison.png` | final F1@5 per test batch; forgetting per earlier batch |
+| `comparison/sequential_batch_comparison.png` | macro-F1 and micro-precision after each batch |
+| `comparison/judge_ablations/judge_ablations_sequential.png` | judge modes: avg F1@5, newest-batch F1@5, avg forgetting after each batch |
+| `comparison/judge_ablations/judge_ablations_final.png` | judge modes: final F1@5 per test batch; forgetting per earlier batch |
+| `comparison/judge_ablations/judge_ablations_f1_matrices.png` | judge modes: F1@5 heatmaps |
+
+- The method graphs show every folder in `results/` with a `summary.csv`, plus one judge run set by
+  `JUDGE_RUN` at the top of the script (currently `judge_merge_learned_seed42`, the proposed method).
+- The judge ablation graphs show the runs listed in `JUDGE_ABLATIONS` (`new`, `evidence`, `learned`).
+- F1@5 is read from `f1@5_matrix.csv` in each method folder, and from
+  `results/judge_ablations/f1@5_matrices/<run>.csv` for judge runs. The EWC, LwF, replay and merged
+  notebooks write these files. Forgetting in the F1@5 graphs is computed from the matrix: best
+  earlier score minus final score. There is no forgetting for batch 5, the last batch trained.
+- The naive baseline's `f1@5_matrix.csv` comes from an older run of `baseline_model.ipynb`.
 
 ---
 
@@ -319,135 +349,110 @@ distils only on the current rows, and the BCE term averages over current and rep
 
 ## The evidence-gated judge (proposed method)
 
-Code: `src/models/judge.py`. Experiment: `src/noteboooks/judge_model.ipynb`.
+Code: `src/models/judge_merge.py`. Experiment: `src/noteboooks/judge_merge_model.ipynb`.
 
 ### Idea
 
 Regularisation methods such as EWC and LwF force **one** set of weights to serve both old and new
-data, so they always trade one against the other. The judge method doesn't change any weights to
-protect old knowledge. Instead it:
+data, using a penalty during training. The judge method instead lets the new model train freely and
+decides **afterwards**, per plant genus, how much of the new weights to keep:
 
-- keeps a **frozen old system** that holds everything learned before,
-- trains a **new model freely** on the new batch, and
-- for **each input and each plant genus**, lets a judge decide how much to trust each of them:
+- the **old model** holds everything learned before,
+- a **new model** (a copy of the old one) is trained freely on the new batch, and
+- the two are **merged into one model** using the evidence for each plant genus. Both originals are
+  then discarded.
 
 ```
-p_final = a · p_new + (1 − a) · p_old,        a ∈ (0, 1)
+output-layer row g (weights + bias):  a_g · new_g + (1 − a_g) · old_g     (one value per plant genus)
+every other parameter (the body):     λ · new + (1 − λ) · old              (one shared value)
 ```
 
-`a` close to 1 means "trust the new model" and `a` close to 0 means "keep the old prediction". The
-gate can differ by genus: for example, trust the new model on genera that are common in the new
-batch, and keep the old prediction on genera the new batch hardly mentions. The main risk the gate
-addresses is the new model drifting on such under-represented genera, which is what forgetting looks
-like in this task.
+The output layer has one row per plant genus, so `a_g` decides, genus by genus, whether to trust the
+new batch (`a_g` near 1) or keep the old knowledge (`a_g` near 0). The body is shared by all genera,
+so it gets one blend factor `λ`.
 
-Gating and ensembling are known ideas in continual learning. We make no claim of novelty without a
+**Cost:** after every batch there is exactly **one model**, the same size as naive fine-tuning, and
+prediction is one ordinary forward pass. Fitting the merge adds at most 4 numbers per batch.
+
+Weight averaging (WiSE-FT, model merging in CL such as CoMA/CoFiMA) and class-wise count-weighted
+aggregation (federated learning) are known ideas. We make no claim of novelty without a full
 literature search.
 
 ### Data split for the judge
 
 Within each batch's 80% training split, `JUDGE_FRACTION = 0.1` of the rows are **held out**, using a
-seeded permutation. These held-out rows are never used to train any model, only to train judges. If
-models trained on them, the judge would learn to over-trust models on data those models had
-memorised.
+seeded permutation. These held-out "practice rows" are never used to train any model, only to fit
+the merge. Otherwise the merge would learn to over-trust the new model on data it had memorised.
 
 So each model trains on 72% of a batch (90% of the 80%), 8% is held out for the judge, and 20% is
 the test set.
 
-### The 7 signals (`judge_features`)
+### Modes (`JUDGE_MODE`)
 
-For each (row, genus) pair, the judge sees:
-
-| # | Signal | Meaning |
+| Mode | Per-genus trust `a_g` | Body `λ` |
 |---|---|---|
-| 1 | `p_old` | old system's probability |
-| 2 | `p_new` | new model's probability |
-| 3 | `abs_diff` = \|p_new − p_old\| | how much they disagree |
-| 4 | `log_label_before` | log(1 + positives of this genus in earlier batches) |
-| 5 | `log_species_before` | log(1 + rows of this bee species in earlier batches) |
-| 6 | `log_label_now` | log(1 + positives of this genus in the current batch) |
-| 7 | `log_species_now` | log(1 + rows of this bee species in the current batch) |
+| `new` | 1 (no merge: keep the new model). Naive fine-tuning on the same 90% of rows; **the fair baseline**. | 1 |
+| `evidence` | **Counting rule:** `a_g = (n_now + 1) / (n_now + n_before + 2)` | learned |
+| `learned` | `logit(a_g) = c_now · log(1 + n_now) − c_before · log(1 + n_before) + b` | learned |
 
-All counts come from **model-training rows only**: earlier batches for `*_before` and the current
-batch for `*_now`. Species id 0 (unknown) always counts as 0, because unknown rows say nothing about
-any one species. The result `z` has shape `(rows, 1053, 7)`.
+`n_before` and `n_now` are the positive counts of genus *g* in earlier batches and in the current
+batch, from model-training rows only.
 
-### Gate modes (`JUDGE_MODE`)
-
-| Mode | How `a` is chosen | Trained? |
-|---|---|---|
-| `new` | `a = 1`: only the new model is used. This is naive fine-tuning on the same 90% of rows. | no |
-| `half` | `a = 0.5`: plain average of old and new | no |
-| `evidence` | `a = (n_now + 1) / (n_now + n_before + 2)` per genus, where `n` = genus positive counts | no |
-| `learned` | `a = Judge(z)` | yes |
-
-**The `evidence` rule** sets the trust to the share of all evidence about a genus that comes from the
+**The counting rule** sets the trust to the share of all evidence about a genus that comes from the
 new batch. The +1 and +2 are Laplace smoothing. Examples:
 
-| n_before | n_now | a | Effect |
+| n_before | n_now | a_g | Effect |
 |---|---|---|---|
-| 90 | 10 | 0.11 | Mostly keep the old prediction |
+| 90 | 10 | 0.11 | Mostly keep the old weights |
 | 50 | 50 | 0.50 | Plain average |
-| 0 | 40 | 0.98 | Trust the new model |
+| 0 | 40 | 0.98 | Take the new weights |
 
-**The `learned` judge** (`Judge` class):
+Its odds are `(n_now + 1) / (n_before + 1)`, so `logit(a_g) = log(1 + n_now) − log(1 + n_before)`.
+The `learned` mode is the same formula with three fitted numbers (`c_now`, `c_before`, `b`). It
+starts exactly at the counting rule (`c_now = c_before = 1`, `b = 0`).
 
-- `JUDGE_HIDDEN = 0` (the main method) is a **logistic regression**: `a = sigmoid(w · z + b)`, with 8
-  parameters. Its weights are easy to read: a positive weight on a signal means "trust the new model
-  more when this signal is high".
-- `JUDGE_HIDDEN = 32` (ablation) is a small MLP: `Linear(7→32) → ReLU → Linear(32→1) → sigmoid`,
-  which can learn non-linear rules.
-- The features are standardised with a mean and standard deviation computed on the practice rows and
-  stored inside the judge.
+### Fitting the merge
+
+- **What is fitted:** `λ` (both merging modes), plus `c_now`, `c_before`, `b` in `learned` mode. At
+  most 4 numbers. `λ` starts at 0.5.
+- **Loss:** a softmax ranking loss over all genera on the practice rows: the true genera should take
+  most of the merged model's probability. This matches the top-5 evaluation.
+- **How:** the merged model's prediction is computed directly from the blended weights
+  (`torch.func.functional_call`), so the loss can be differentiated with respect to `λ` and the
+  trust values. Adam, full batch, `JUDGE_STEPS = 300`, `JUDGE_LR = 0.05`. The old and new models
+  stay frozen.
+- **Merge check:** before fitting, the notebook prints practice Hit@5 for whole-model blends
+  `λ = a = 0, 0.25, 0.5, 0.75, 1`. This confirms that blending the two models is smooth (no collapse
+  in the middle). With seed 42 it was smooth at every stage, and the best blends were in between,
+  for example at stage 2: 0.386, 0.403, 0.423, 0.423, 0.405.
 
 ### Per-batch procedure
 
 For batch *t*:
 
-1. **Train the new model.** Make a deep copy of the previous batch's model, or a fresh model for
+1. **Train the new model.** Make a deep copy of the current merged model, or a fresh model for
    batch 1. Train it on batch *t*'s model-training rows for 8 epochs, with the shared BCE loss and a
-   **fresh** AdamW optimizer, and no CL penalty. Then freeze a copy.
+   **fresh** AdamW optimizer, and no CL penalty. Then freeze it.
 2. **Pick practice rows** (from batch 2 on). Take an **equal number from every batch seen so far**:
    the stored held-out rows of batches 1…*t*−1, plus a random sample of batch *t*'s held-out rows.
    Balancing matches the `avg_seen_*` metrics, which weight every batch equally.
-3. **Train the judge** (`learned` mode only).
-   - `p_old` comes from the current gated system and `p_new` from the new model. Both stay frozen,
-     and only the judge is fitted.
-   - Loss: BCE on `p_final` against the true labels, with the same `pos_weight` as the models.
-   - Optimisation: full batch, Adam, `JUDGE_STEPS = 300`, `JUDGE_LR = 0.05`.
-4. **Add the stage.** The frozen new model, its judge (or rule) and its evidence counts are appended
-   to the `GatedSystem`.
-5. **Update the judge memory and counts.**
-   - Batch *t*'s held-out rows are added to memory.
+3. **Merge** (`evidence` and `learned` modes). Fit the merge values on the practice rows and build
+   the single merged model. In `new` mode, the new model simply replaces the old one.
+4. **Update the judge memory and counts.**
+   - Batch *t*'s held-out rows are added to memory, shuffled with **one** permutation for all
+     columns so each row keeps its own labels.
    - Every stored batch is then trimmed to `JUDGE_MEMORY // (number of stored batches)` rows, so the
-     memory is capped at **1,024 rows in total**, the same budget as replay. Per batch that is 1,024,
-     512, 341, 256 and then 204 rows.
+     memory is capped at **1,024 rows in total**, the same budget as replay.
    - The `*_now` counts are added to the `*_before` counts.
-6. **Evaluate** the gated system on the test set of every batch seen so far, using the shared
+5. **Evaluate** the merged model on the test set of every batch seen so far, using the shared
    `evaluate_on_batch`.
-
-### How prediction works (`GatedSystem`)
-
-The stages form a chain, and the "old system" at stage *t* is itself the gated mix of stages 1…*t*−1:
-
-```
-p = sigmoid(model_1(x))
-for stage in 2..t:
-    p_new = sigmoid(model_stage(x))
-    a     = gate_stage(p, p_new, x)        # judge or rule
-    p     = a · p_new + (1 − a) · p
-return logit(p)
-```
-
-Returning logits rather than probabilities lets `evaluate_on_batch` score the gated system like any
-single model. Rows are processed in chunks of 4,096 to limit memory use.
 
 ### Invariants (do not break)
 
-- Judge practice rows are never used to train any model.
+- Practice rows are never used to train any model.
 - Practice rows are balanced across seen batches.
-- Evidence counts for stage *t* use training rows only: batches before *t* for `*_before`, and batch
-  *t* for `*_now`.
+- Evidence counts for stage *t* use training rows only: batches before *t* for `n_before`, and batch
+  *t* for `n_now`.
 - Stored old rows are capped at `JUDGE_MEMORY` in total.
 - Rarity for evaluation is defined from earlier batches only.
 
@@ -457,61 +462,44 @@ single model. Rows are processed in chunks of 4,096 to limit memory use.
 |---|---|---|
 | `JUDGE_FRACTION` | 0.1 | share of each batch's training rows held out for the judge |
 | `JUDGE_MEMORY` | 1024 | maximum stored old held-out rows, split equally across earlier batches |
-| `JUDGE_MODE` | `"learned"` | `"learned"`, `"half"`, `"evidence"` or `"new"` |
-| `JUDGE_HIDDEN` | 0 | 0 = logistic regression, 32 = MLP |
-| `JUDGE_STEPS`, `JUDGE_LR` | 300, 0.05 | judge optimisation |
+| `JUDGE_MODE` | `"learned"` | `"new"`, `"evidence"` or `"learned"` |
+| `JUDGE_STEPS`, `JUDGE_LR` | 300, 0.05 | merge optimisation |
 
 Implementation details:
 
 - Body size is off; there are 5 continuous features.
 - `pos_weight` is computed from batch 1's model-training rows (90%).
-- Before each batch, the model chain is reseeded with `RANDOM_SEED · 1000 + batch_id`. Every
-  ablation therefore trains **exactly the same models**, and runs differ only in the gate.
+- Before each batch, the model is reseeded with `RANDOM_SEED · 1000 + batch_id`.
 
-### Running the ablations
+### Running the experiments
 
-Each run changes one setting:
+| Run | `JUDGE_MODE` | Purpose |
+|---|---|---|
+| 0 | `new` | new model only: **the fair baseline** |
+| 1 | `evidence` | merge with the counting rule |
+| 2 | `learned` | merge with learned trust values |
 
-| Run | `JUDGE_MODE` | `JUDGE_HIDDEN` | Purpose |
-|---|---|---|---|
-| 1 | `new` | 0 | naive fine-tuning on the same 90% of training rows: **the fair baseline** |
-| 2 | `half` | 0 | plain average; the judge must beat this |
-| 3 | `evidence` | 0 | hand-written rule |
-| 4 | `learned` | 0 | the method |
-| 5 | `learned` | 32 | MLP ablation |
+`JUDGE_MODE` and `RANDOM_SEED` can be set as environment variables before starting Jupyter or
+Python, for example `JUDGE_MODE=evidence`. Otherwise, change the defaults in the notebook's first
+cell.
 
-`JUDGE_MODE`, `JUDGE_HIDDEN` and `RANDOM_SEED` can be set as environment variables before starting
-Jupyter or Python, for example `JUDGE_MODE=evidence`. Otherwise, change the defaults in the
-notebook's first cell.
-
-Each run writes one CSV to `results/judge_ablations/judge_<mode>_h<hidden>_seed<seed>.csv`. It never
+Each run writes one CSV to `results/judge_ablations/judge_merge_<mode>_seed<seed>.csv`. It never
 overwrites: if the name is taken, it adds `_2`, `_3` and so on. The file is in long format, with
 columns `table, metric, after_batch, eval_batch, value`, and holds the same metrics the baseline
 saves: the summary columns, the macro-F1, accuracy and macro/micro-precision matrices, and the
 per-batch forgetting table. To get a matrix back:
 
 ```python
-df = pd.read_csv("results/judge_ablations/judge_evidence_h0_seed42.csv")
+df = pd.read_csv("results/judge_ablations/judge_merge_evidence_seed42.csv")
 df[df.metric == "macro_f1"].pivot(index="after_batch", columns="eval_batch", values="value")
 ```
 
-The ranking metrics (Hit@5 and the others), memory use and the learned judge's weights are printed by
-the notebook but not saved.
+Each run also writes its F1@5 matrix to `results/judge_ablations/f1@5_matrices/` under the same
+file name, for the graphs. The other ranking metrics (Hit@5 and the rest), memory use and the merge
+log (merge check, `λ`, trust values) are printed by the notebook but not saved.
 
-Compare the judge with **run 1**, not with `baseline_model.ipynb`. The baseline trains on 100% of
-the training rows, so it isn't a like-for-like comparison.
-
-### Cost
-
-Prediction runs every stage's model, so cost grows with each batch: after batch 5 the system holds 5
-models, about 2.4M parameters. Planned fixes, in order of preference:
-
-1. Run the judge only on each input's candidate genera (the union of both models' top 50); the rest
-   keep `p_old`. Sub-sample negatives when training the judge.
-2. Merge the old and new weights into one model: one blend factor λ for the body, and a per-genus
-   `a_g` (from counts) for the output-layer rows. First check that merging is smooth for
-   λ ∈ {0, 0.25, 0.5, 0.75, 1}.
-3. Distil the chain into a single model after each batch.
+Compare with **run 0**, not with `baseline_model.ipynb`. The baseline trains on 100% of the
+training rows, so it isn't a like-for-like comparison.
 
 ---
 
@@ -520,47 +508,80 @@ models, about 2.4M parameters. Planned fixes, in order of preference:
 **All results are from a single seed (42).** Differences of 0.01–0.02 in Hit@5 are not confirmed.
 At least 3 seeds are needed before any claim.
 
-Scores after batch 5, averaged over all five test sets (`avg_seen_*`):
+Scores after batch 5, averaged over all five test sets (`avg_seen_*`). "Newest" is Hit@5 on batch 5.
 
-| Method | Hit@5 | Recall@5 | nDCG@5 | Rare Recall@5 | Hit@5 forgetting | Memory |
-|---|---|---|---|---|---|---|
-| Judge: `evidence` rule | **0.425** | **0.319** | **0.253** | 0.041 | **0.003** | 5 models |
-| Judge: `half` | 0.419 | 0.315 | 0.251 | 0.032 | 0.039 | 5 models |
-| Judge: `learned`, MLP | 0.409 | 0.307 | 0.242 | 0.020 | 0.059 | 5 models + 1,024 rows |
-| Replay (rarity-aware)\* | 0.404 | 0.303 | 0.242 | **0.095** | 0.068 | 1 model + 1,024 rows |
-| LwF\* | 0.404 | 0.304 | 0.239 | 0.047 | 0.056 | 2 models |
-| Judge: `learned`, logistic | 0.388 | 0.291 | 0.230 | 0.034 | 0.092 | 5 models + 1,024 rows |
-| Judge: `new` (fair baseline) | 0.386 | 0.289 | 0.229 | 0.035 | 0.093 | 1 model |
-| EWC\* | 0.375 | 0.276 | 0.216 | 0.057 | 0.057 | 1 model + Fisher |
+| Method | Hit@5 | F1@5 | Recall@5 | nDCG@5 | Rare Recall@5 | Hit@5 forgetting | Newest | Memory |
+|---|---|---|---|---|---|---|---|---|
+| Merged: `learned` | **0.418** | **0.137** | **0.313** | **0.249** | 0.026 | 0.031 | 0.449 | 1 model + 1,024 rows |
+| Merged: `evidence` (counting rule) | 0.417 | 0.136 | 0.311 | 0.246 | 0.025 | **0.013** | 0.421 | 1 model + 1,024 rows |
+| Replay (rarity-aware)\* | 0.409 | 0.134 | 0.307 | 0.246 | **0.082** | 0.060 | **0.486** | 1 model + 1,024 rows |
+| LwF\* | 0.408 | 0.133 | 0.307 | 0.242 | 0.041 | 0.054 | 0.481 | 2 models |
+| Merged: `new` (fair baseline) | 0.385 | 0.126 | 0.289 | 0.229 | 0.034 | 0.094 | 0.482 | 1 model |
+| EWC\* | 0.376 | 0.122 | 0.278 | 0.219 | 0.057 | 0.063 | 0.435 | 1 model + Fisher |
 
-\* EWC, LwF and replay ran with body size on, on 100% of the training rows, and with one optimizer
-kept across batches. The judge runs use 90% of the training rows with body size off. These rows are
-therefore not a controlled comparison.
+All runs use the same 5 continuous inputs (body size off). \* EWC, LwF and replay train on 100% of
+the training rows and keep one optimizer across batches; the merged runs train on 90% (the rest is
+held out for the judge) with a fresh optimizer per batch. These rows are therefore not a fully
+controlled comparison, and the difference favours EWC, LwF and replay.
+
+The EWC, LwF and replay numbers come from their notebooks as saved on 2026-12-08 (run in Jupyter).
+LwF's F1@5 matrix comes from an earlier run than its summary; they differ by at most 0.0008 F1@5.
+
+**Removed earlier versions.** Two earlier versions kept **every** batch's model and mixed their
+predictions per input and genus (a chain of gates), so prediction cost grew with each batch (5 models
+after batch 5). They were removed on 2026-12-08 because of that cost: v1 (`src/models/judge.py`,
+`judge_model.ipynb`) is in git history; v2 (`src/models/judge_v2.py`, `judge_model_v2.ipynb`) was
+never committed. Their last results, seed 42, for reference:
+
+| Removed run | Hit@5 | Recall@5 | nDCG@5 | Rare Recall@5 | Hit@5 forgetting | Newest | Memory |
+|---|---|---|---|---|---|---|---|
+| v2 learned judge, MLP | 0.441 | 0.333 | 0.266 | 0.034 | 0.011 | 0.460 | 5 models + 1,024 rows |
+| v2 learned judge, linear | 0.434 | 0.327 | 0.258 | 0.029 | 0.015 | 0.442 | 5 models + 1,024 rows |
+| v2 counting rule | 0.425 | 0.320 | 0.253 | 0.044 | 0.003 | 0.414 | 5 models |
+| v1 learned, logistic | 0.445 | 0.337 | 0.270 | 0.048 | 0.007 | 0.451 | 5 models + 1,024 rows |
+| v1 learned, MLP | 0.433 | 0.327 | 0.260 | 0.049 | 0.014 | 0.445 | 5 models + 1,024 rows |
+| v1 `half` (50/50) | 0.419 | 0.315 | 0.251 | 0.032 | 0.039 | 0.467 | 5 models |
+
+These numbers come from runs made after a bug fix: an earlier notebook version shuffled each column
+of the stored held-out rows separately, which paired bees with the wrong plants in the practice
+rows. The merged model was built after the fix.
 
 What the results suggest so far:
 
-- **Keeping the old models helps.** Both fixed gates (`half` and `evidence`) beat naive fine-tuning
-  by more than 0.03 Hit@5, and they lead the table.
-- **The learned logistic judge doesn't help yet.** It ends up close to `new`. Its weights favour
-  whichever model gives the higher probability, which mostly means the new one. One likely cause,
-  not yet tested, is the training loss: BCE with `pos_weight` rewards raising probabilities rather
-  than ranking the top 5 correctly.
-- **The `evidence` rule nearly removes forgetting, but scores lowest on the newest batch** (Hit@5
-  0.411 vs about 0.48). It holds back the new model wherever older batches have more evidence.
-- **Replay is clearly best for rare genera.**
+- **Merging helps at no prediction cost.** With one model, the same size as naive fine-tuning, both
+  merging modes beat `new` by about 0.03 Hit@5 and cut Hit@5 forgetting from 0.094 to 0.013–0.031.
+- **Against EWC, LwF and replay**, the merged runs are about 0.01 Hit@5 ahead of replay and LwF
+  (not confirmed with one seed) and 0.04 ahead of EWC. The clearer gain is forgetting: 0.013–0.031
+  vs 0.054–0.063.
+- **The merge is smooth.** Blending old and new weights doesn't collapse in between; the best
+  blends are interior.
+- **In the F1@5 graphs**, the merged `learned` run ends best on test batches 1–3 and has the lowest
+  forgetting on every earlier batch. It is weaker on the newest batch (0.150 F1@5 on batch 5, vs
+  0.163–0.165 for LwF, replay and naive): it remembers more and learns each new batch a little less.
+  On the macro-F1 threshold metric it looks weaker; that metric doesn't match how the merge is fitted
+  (ranking), so the F1@5 graphs are the relevant ones.
+- **Learned trust barely beats the counting rule** (0.418 vs 0.417). It does better on the newest
+  batch (0.449 vs 0.421) but forgets more (0.031 vs 0.013).
+- **Merging costs about 0.01–0.02 Hit@5** compared with the removed versions that kept all five
+  models. Those could also use bee-species counts per input; the merged model can only decide per
+  plant genus.
+- **Rare genera are the weak point.** The merged runs have the lowest rare-genus recall; replay is
+  clearly best there.
 
 ---
 
 ## Known issues and open work
 
 - **Seeds.** All results come from one seed. Run at least 3 before claiming a difference.
-- **Body size.** It is still on in the EWC, LwF, replay and ablation notebooks; a fair comparison
-  needs it off everywhere.
-- **Baseline notebook.** `baseline_model.ipynb` uses 4 continuous features and threshold-only
-  metrics.
-- **Judge training.** Try a ranking-aware loss, or no `pos_weight`, for the learned judge.
-- **Missing runs.** There is no uniform-replay standalone run (`RARITY_AWARE = False`, body size
-  off), no joint-training upper bound, and no popularity baseline.
+- **Baseline notebook.** `baseline_model.ipynb` uses 4 continuous features (`month_sin` is
+  missing) and threshold-only metrics.
+- **Ablation notebook.** `ablation_studies.ipynb` was rerun without body size; it writes its results
+  to `runs/ablation/` (not `results/`), and they are not used in the graphs or tables above.
+- **Training rows.** EWC, LwF and replay train on 100% of the training rows, the merged judge on 90%.
+- **Judge comparison.** Run seeds 43 and 44 for the three merged modes before choosing between
+  the counting rule and learned trust.
+- **Missing runs.** There is no uniform-replay standalone run (`RARITY_AWARE = False`), no
+  joint-training upper bound, and no popularity baseline.
 - **Possible leakage.** The random row split can put near-duplicate rows in both train and test.
 - **Label and vocabulary quality.** The species vocabulary includes non-species entries (BOLD codes,
   single-word and higher-rank names), and some plant labels are not genera.

@@ -20,6 +20,7 @@ def find_project_root() -> Path:
 
 
 JUDGE_DIR = "judge_ablations"
+F1_AT5_JUDGE_DIR = "f1@5_matrices"  # judge F1@5 matrices: results/judge_ablations/f1@5_matrices/<run>.csv
 
 
 def load_judge_results(path: Path) -> dict[str, pd.DataFrame]:
@@ -46,17 +47,16 @@ def load_judge_results(path: Path) -> dict[str, pd.DataFrame]:
     return data
 
 
-def best_judge_run(results_dir: Path) -> set[str]:
-    """Name of the judge ablation with the highest final avg_seen_f1 (empty set if none)."""
-    scores = {}
-    for path in (results_dir / JUDGE_DIR).glob("*.csv"):
-        summary = load_judge_results(path)["summary"]
-        scores[path.stem] = summary.loc[summary["after_batch"].idxmax(), "avg_seen_f1"]
-    if not scores:
+JUDGE_RUN = "judge_merge_learned_seed42"  # the proposed method: merged model, learned trust
+
+
+def judge_run(results_dir: Path) -> set[str]:
+    """The judge run to plot (JUDGE_RUN), or an empty set if its file is missing."""
+    if not (results_dir / JUDGE_DIR / f"{JUDGE_RUN}.csv").is_file():
+        print(f"Judge run not found: {JUDGE_RUN}")
         return set()
-    best = max(scores, key=scores.get)
-    print(f"Best judge run (final avg_seen_f1): {best}")
-    return {best}
+    print(f"Judge run: {JUDGE_RUN}")
+    return {JUDGE_RUN}
 
 
 def load_model_results(results_dir: Path, model_name: str) -> dict[str, pd.DataFrame]:
@@ -96,11 +96,30 @@ def load_model_results(results_dir: Path, model_name: str) -> dict[str, pd.DataF
     else:
         raise FileNotFoundError(f"No results found for '{model_name}' in {results_dir}")
 
-    for mat_name in ["macro_f1_matrix", "acc_matrix", "macro_prec_matrix", "micro_prec_matrix"]:
+    # F1@5 (ranking F1 over each row's top 5 genera): the main metric for the graphs.
+    if judge_file.is_file():
+        f1_at5_file = results_dir / JUDGE_DIR / F1_AT5_JUDGE_DIR / f"{model_name}.csv"
+    else:
+        f1_at5_file = model_dir / "f1@5_matrix.csv"
+    if not f1_at5_file.is_file():
+        raise FileNotFoundError(f"No F1@5 matrix for '{model_name}': {f1_at5_file}")
+    data["f1@5_matrix"] = pd.read_csv(f1_at5_file, index_col=0)
+
+    for mat_name in ["macro_f1_matrix", "acc_matrix", "macro_prec_matrix", "micro_prec_matrix", "f1@5_matrix"]:
         data[mat_name].index = data[mat_name].index.astype(int)
         data[mat_name].columns = [int(float(c)) for c in data[mat_name].columns]
 
     return data
+
+
+def forgetting_from_matrix(mat: pd.DataFrame) -> pd.DataFrame:
+    """Per earlier batch: best score before the final batch minus the final score."""
+    final_b = mat.index.max()
+    rows = []
+    for b in [c for c in mat.columns if c < final_b]:
+        best_prior = mat.loc[[r for r in mat.index if b <= r < final_b], b].max()
+        rows.append({"batch": b, "forgetting": best_prior - mat.loc[final_b, b]})
+    return pd.DataFrame(rows)
 
 
 def compare_models(results_dir: Path, model_names: list[str]) -> None:
@@ -145,43 +164,43 @@ def compare_models(results_dir: Path, model_names: list[str]) -> None:
     plt.close(fig)
 
     # ------------------------------------------------------------------
-    # Final State After Batch 5: Per-Batch Macro-F1 & Net Forgetting
+    # Final State After Batch 5: Per-Batch F1@5 & Net Forgetting
     # ------------------------------------------------------------------
     fig, axes = plt.subplots(1, 2, figsize=(14, 5))
 
-    # Panel A: Final Macro-F1 on every test batch (1..5) after Batch 5
+    # Panel A: Final F1@5 on every test batch (1..5) after Batch 5
     final_f1_rows = []
     for name in model_names:
-        f1_mat = all_data[name]["macro_f1_matrix"]
+        f1_mat = all_data[name]["f1@5_matrix"]
         final_b = f1_mat.index.max()
         for eval_b in f1_mat.columns:
             final_f1_rows.append(
                 {
                     "model": name,
                     "test_batch": f"Batch {eval_b}",
-                    "final_macro_f1": f1_mat.loc[final_b, eval_b],
+                    "final_f1@5": f1_mat.loc[final_b, eval_b],
                 }
             )
     final_f1_df = pd.DataFrame(final_f1_rows)
-    sns.barplot(data=final_f1_df, x="test_batch", y="final_macro_f1", hue="model", ax=axes[0])
-    axes[0].set_title("Final Macro-F1 per Test Batch (After Batch 5)")
+    sns.barplot(data=final_f1_df, x="test_batch", y="final_f1@5", hue="model", ax=axes[0])
+    axes[0].set_title("Final F1@5 per Test Batch (After Batch 5)")
     axes[0].set_xlabel("Test Batch")
-    axes[0].set_ylabel("Macro-F1")
+    axes[0].set_ylabel("F1@5")
 
-    # Panel B: Net Forgetting per Historical Batch (1..4) after Batch 5
+    # Panel B: Net Forgetting per Historical Batch (1..4) after Batch 5, from the F1@5 matrix
     forgetting_rows = []
     for name in model_names:
-        f_df = all_data[name]["per_batch_forgetting"].copy()
+        f_df = forgetting_from_matrix(all_data[name]["f1@5_matrix"])
         f_df["model"] = name
         f_df["test_batch"] = f_df["batch"].apply(lambda b: f"Batch {int(b)}")
         forgetting_rows.append(f_df)
     all_forgetting_df = pd.concat(forgetting_rows, ignore_index=True)
 
-    sns.barplot(data=all_forgetting_df, x="test_batch", y="forgetting_f1", hue="model", ax=axes[1])
+    sns.barplot(data=all_forgetting_df, x="test_batch", y="forgetting", hue="model", ax=axes[1])
     axes[1].axhline(0.0, color="gray", linestyle="--", linewidth=1)
     axes[1].set_title("Net Forgetting per Historical Batch (Lower = Better)")
     axes[1].set_xlabel("Historical Batch")
-    axes[1].set_ylabel("Forgetting (Peak - Final Macro-F1)")
+    axes[1].set_ylabel("Forgetting (Peak - Final F1@5)")
 
     fig.suptitle("End-of-Run Performance & Forgetting by Model", fontsize=14, fontweight="bold")
     plt.tight_layout()
@@ -189,16 +208,16 @@ def compare_models(results_dir: Path, model_names: list[str]) -> None:
     plt.close(fig)
 
     # ------------------------------------------------------------------
-    # Macro-F1 Heatmaps for Each Model
+    # F1@5 Heatmaps for Each Model
     # ------------------------------------------------------------------
     n = len(model_names)
     fig, axes = plt.subplots(1, n, figsize=(5.2 * n, 4.5), squeeze=False)
-    vmin = min(all_data[m]["macro_f1_matrix"].min().min() for m in model_names)
-    vmax = max(all_data[m]["macro_f1_matrix"].max().max() for m in model_names)
+    vmin = min(all_data[m]["f1@5_matrix"].min().min() for m in model_names)
+    vmax = max(all_data[m]["f1@5_matrix"].max().max() for m in model_names)
 
     for ax, name in zip(axes[0], model_names):
         sns.heatmap(
-            all_data[name]["macro_f1_matrix"],
+            all_data[name]["f1@5_matrix"],
             annot=True,
             fmt=".4f",
             cmap="YlGnBu",
@@ -212,12 +231,134 @@ def compare_models(results_dir: Path, model_names: list[str]) -> None:
         ax.set_xlabel("Evaluated Test Batch")
         ax.set_ylabel("After Training Batch")
 
-    fig.suptitle("Macro-F1 Evaluation Matrices (Shared Color Scale)", fontsize=14, fontweight="bold")
+    fig.suptitle("F1@5 Evaluation Matrices (Shared Color Scale)", fontsize=14, fontweight="bold")
     plt.tight_layout()
     fig.savefig(out_dir / "f1_matrices.png", dpi=300, bbox_inches="tight")
     plt.close(fig)
 
-    
+
+# Judge ablations (merged model), in plotting order: file name -> label
+JUDGE_ABLATIONS = {
+    "judge_merge_new_seed42": "new (no merge, fair baseline)",
+    "judge_merge_evidence_seed42": "evidence (counting rule)",
+    "judge_merge_learned_seed42": "learned (proposed)",
+}
+
+
+def compare_judge_ablations(results_dir: Path) -> None:
+    """Separate F1@5 graphs comparing the judge ablations only.
+
+    Saves to results/comparison/judge_ablations/. All panels come from the F1@5 matrices in
+    results/judge_ablations/f1@5_matrices/ (forgetting = best earlier score - current score).
+    """
+    mat_dir = results_dir / JUDGE_DIR / F1_AT5_JUDGE_DIR
+    mats = {}
+    for run, label in JUDGE_ABLATIONS.items():
+        path = mat_dir / f"{run}.csv"
+        if not path.is_file():
+            print(f"Judge ablation not found, skipped: {path}")
+            continue
+        mat = pd.read_csv(path, index_col=0)
+        mat.index = mat.index.astype(int)
+        mat.columns = [int(float(c)) for c in mat.columns]
+        mats[label] = mat
+    if not mats:
+        return
+
+    out_dir = results_dir / "comparison" / "judge_ablations"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    sns.set_theme(style="whitegrid", context="notebook")
+    labels = list(mats)
+
+    # 1. Across batches: average over seen batches, newest batch, average forgetting
+    rows = []
+    for label, mat in mats.items():
+        for t in mat.index:
+            seen = [b for b in mat.columns if b <= t]
+            forgetting = [
+                mat.loc[[r for r in mat.index if b <= r < t], b].max() - mat.loc[t, b]
+                for b in seen if b < t
+            ]
+            rows.append({
+                "model": label,
+                "after_batch": t,
+                "avg_seen": mat.loc[t, seen].mean(),
+                "newest": mat.loc[t, t],
+                "avg_forgetting": float(np.mean(forgetting)) if forgetting else 0.0,
+            })
+    seq = pd.DataFrame(rows)
+
+    fig, axes = plt.subplots(1, 3, figsize=(18, 5))
+    panels = [
+        ("avg_seen", "Avg F1@5 over Seen Batches (Overall)", "F1@5"),
+        ("newest", "F1@5 on the Newest Batch (Plasticity)", "F1@5"),
+        ("avg_forgetting", "Avg Forgetting (Lower = Better)", "Forgetting (F1@5)"),
+    ]
+    for ax, (col, title, ylabel) in zip(axes, panels):
+        for label in labels:
+            part = seq[seq["model"] == label]
+            ax.plot(part["after_batch"], part[col], marker="o", linewidth=2.2, label=label)
+        if col == "avg_forgetting":
+            ax.axhline(0.0, color="gray", linestyle=":", linewidth=1)
+        ax.set_title(title)
+        ax.set_xlabel("After Training Batch")
+        ax.set_ylabel(ylabel)
+        ax.set_xticks(sorted(seq["after_batch"].unique()))
+        ax.legend()
+    fig.suptitle("Judge Ablations Across Sequential Batches", fontsize=14, fontweight="bold")
+    plt.tight_layout()
+    fig.savefig(out_dir / "judge_ablations_sequential.png", dpi=300, bbox_inches="tight")
+    plt.close(fig)
+
+    # 2. After the final batch: F1@5 per test batch and forgetting per earlier batch
+    final_rows, forgetting_rows = [], []
+    for label, mat in mats.items():
+        final_b = mat.index.max()
+        for b in mat.columns:
+            final_rows.append({"model": label, "test_batch": f"Batch {b}", "f1@5": mat.loc[final_b, b]})
+        f_df = forgetting_from_matrix(mat)
+        f_df["model"] = label
+        f_df["test_batch"] = f_df["batch"].apply(lambda b: f"Batch {int(b)}")
+        forgetting_rows.append(f_df)
+
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+    sns.barplot(data=pd.DataFrame(final_rows), x="test_batch", y="f1@5", hue="model", ax=axes[0])
+    axes[0].set_title("Final F1@5 per Test Batch (After Batch 5)")
+    axes[0].set_xlabel("Test Batch")
+    axes[0].set_ylabel("F1@5")
+    sns.barplot(
+        data=pd.concat(forgetting_rows, ignore_index=True),
+        x="test_batch", y="forgetting", hue="model", ax=axes[1],
+    )
+    axes[1].axhline(0.0, color="gray", linestyle="--", linewidth=1)
+    axes[1].set_title("Net Forgetting per Historical Batch (Lower = Better)")
+    axes[1].set_xlabel("Historical Batch")
+    axes[1].set_ylabel("Forgetting (Peak - Final F1@5)")
+    fig.suptitle("Judge Ablations: End-of-Run Performance & Forgetting", fontsize=14, fontweight="bold")
+    plt.tight_layout()
+    fig.savefig(out_dir / "judge_ablations_final.png", dpi=300, bbox_inches="tight")
+    plt.close(fig)
+
+    # 3. F1@5 heatmaps
+    n = len(labels)
+    fig, axes = plt.subplots(1, n, figsize=(5.2 * n, 4.5), squeeze=False)
+    vmin = min(m.min().min() for m in mats.values())
+    vmax = max(m.max().max() for m in mats.values())
+    for ax, label in zip(axes[0], labels):
+        sns.heatmap(
+            mats[label], annot=True, fmt=".4f", cmap="YlGnBu", vmin=vmin, vmax=vmax,
+            linewidths=0.5, linecolor="white", ax=ax,
+        )
+        ax.set_title(label)
+        ax.set_xlabel("Evaluated Test Batch")
+        ax.set_ylabel("After Training Batch")
+    fig.suptitle("Judge Ablations: F1@5 Evaluation Matrices (Shared Color Scale)", fontsize=14, fontweight="bold")
+    plt.tight_layout()
+    fig.savefig(out_dir / "judge_ablations_f1_matrices.png", dpi=300, bbox_inches="tight")
+    plt.close(fig)
+    print(f"Judge ablation graphs saved to {out_dir}")
+
+
 if __name__ == "__main__":
     project_root = find_project_root()
     results_dir = project_root / "results"
@@ -235,10 +376,11 @@ if __name__ == "__main__":
             for p in results_dir.glob("*.csv")
             if p.stem != "model_leaderboard"
         }
-        | best_judge_run(results_dir)
+        | judge_run(results_dir)
     )
 
     if not discovered_models:
         raise RuntimeError(f"No saved model results found in {results_dir}")
 
     compare_models(results_dir, discovered_models)
+    compare_judge_ablations(results_dir)
