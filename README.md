@@ -1,6 +1,6 @@
 # Continual Learning for Evolving Ecological Knowledge
 
-This COMP 5116 project studies catastrophic forgetting in bee-plant interaction
+This project studies catastrophic forgetting in bee-plant interaction
 prediction. Given a bee taxon, month, and location, an embedding-based MLP ranks
 plant genera. The experiments compare sequential fine-tuning, Elastic Weight
 Consolidation (EWC), Learning without Forgetting (LwF), and experience replay.
